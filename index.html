@@ -114,6 +114,7 @@ canvas.drag{cursor:grabbing}
     <label class="check"><input type="checkbox" id="along" checked><span>Run lines along narrow strips<small>A vertical joint gets one vertical line instead of short horizontal ones.</small></span></label>
     <label class="check"><input type="checkbox" id="zig" checked><span>Join lines in the same area into one zig-zag<small>Fewer stops; the joins burn along the area’s edge.</small></span></label>
     <label class="check"><input type="checkbox" id="trim" checked><span>Stop lines half a kerf short of outer edges<small>The laser dot is round, so a line that runs to the edge burns half a kerf past it.</small></span></label>
+    <div class="field"><span>Join lines in a straight row across gaps up to (mm)<small>Joins lines that a branching joint cuts into pieces, so a thin strip burns as one line. Only joins across filled area; the small square where a joined line crosses the joint is burned twice. Follows kerf + 0.03 until you type a value. 0 leaves them separate.</small></span><input type="number" id="bridge" step="0.01" min="0" value="0"></div>
     <p class="note">Lines that share an X (or Y) are burned as one pass, lowest to highest, with the next pass running back the other way.</p>
     <div class="field"><span>Split a pass at gaps over (mm)<small>0 keeps every column and row as one pass.</small></span><input type="number" id="gap" step="0.5" min="0" value="0"></div>
 
@@ -411,12 +412,43 @@ function hatchLayer(polysWorld, opts) {
     }
   }
   let list = runs.filter(Boolean).map(simplify);
+  if (opts.bridgeGap > 0) list = bridgeLines(list, R, opts.bridgeGap, k);
   const groupsR = orderRuns(list, opts.splitGap || 0);
   // back to world
   const { ca, sa } = R;
   const toW = p => [p[0] * ca - p[1] * sa, p[0] * sa + p[1] * ca];
   const groups = groupsR.map(g => g.map(r => r.map(toW)));
   return { paths: [].concat(...groups), groups, cells: R.cells.length };
+}
+// merge single lines that sit on the same row or column across a short gap, if the gap is all inside the region
+// (e.g. a thin strip interrupted wherever a joint branches off it); the gap is then burned twice where the joint's own line crosses it
+function bridgeLines(list, R, maxGap, k) {
+  const q = 1e-3, rows = new Map(), cols = new Map(), out = [];
+  for (const r of list) {
+    if (r.length === 2) {
+      const [a, b] = r;
+      if (Math.abs(a[1] - b[1]) < 1e-9) { const kk = Math.round(a[1] / q); (rows.get(kk) || rows.set(kk, []).get(kk)).push(a[0] <= b[0] ? r : [b, a]); continue; }
+      if (Math.abs(a[0] - b[0]) < 1e-9) { const kk = Math.round(a[0] / q); (cols.get(kk) || cols.set(kk, []).get(kk)).push(a[1] <= b[1] ? r : [b, a]); continue; }
+    }
+    out.push(r);
+  }
+  const step = Math.max(k / 4, 1e-3);
+  const clear = (p, r) => { // every sample across the gap must be inside the region
+    const L = Math.hypot(r[0] - p[0], r[1] - p[1]), n = Math.max(1, Math.ceil(L / step));
+    for (let i = 0; i <= n; i++) { const t = i / n; if (!insideRegion(R, p[0] + (r[0] - p[0]) * t, p[1] + (r[1] - p[1]) * t)) return false; }
+    return true;
+  };
+  for (const [map, ax] of [[cols, 1], [rows, 0]]) for (const segs of map.values()) {
+    segs.sort((u, v) => u[0][ax] - v[0][ax]);
+    let cur = segs[0].slice();
+    for (let i = 1; i < segs.length; i++) {
+      const s = segs[i], gap = s[0][ax] - cur[1][ax];
+      if (gap <= maxGap + 1e-9 && (gap <= 0 || clear(cur[1], s[0]))) { if (s[1][ax] > cur[1][ax]) cur[1] = s[1]; }
+      else { out.push(cur); cur = s.slice(); }
+    }
+    out.push(cur);
+  }
+  return out;
 }
 function simplify(r) { // drop collinear interior points
   if (r.length < 3) return r; const out = [r[0]];
@@ -637,7 +669,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = api; else 
 const C = window.FillToLines;
 const LB = ['#000000','#0000FF','#FF0000','#00E000','#D0D000','#FF8000','#00E0E0','#FF00FF','#B4B4B4','#0000A0','#A00000','#00A000','#A0A000','#C08000','#00A0FF','#A000A0','#808080','#7D87B9','#BB7784','#4A6FE3','#D33F6A','#8CD78C','#F0B98D','#F6C4E1','#FA9ED4','#500A78','#B45A00','#004754','#86FA88','#FFDB66'];
 const $ = id => document.getElementById(id);
-let project = null, fileName = '', results = null, view = null;
+let project = null, fileName = '', results = null, view = null, bridgeAuto = true;
 
 // ---------- file ----------
 const drop = $('drop');
@@ -682,6 +714,7 @@ function showLayers() {
     lab.append(cb, sw, t); row.append(lab, m); box.appendChild(row);
   });
   $('kerf').value = fills[0].interval;
+  bridgeAuto = true; syncBridge();
   $('angle').value = fills[0].angle || 0;
   $('layersSec').hidden = false; $('settingsSec').hidden = false; $('resultsSec').hidden = true;
   $('status').textContent = '';
@@ -690,7 +723,7 @@ function showLayers() {
 // ---------- generate ----------
 function params() {
   return { kerf: +$('kerf').value, angle: +$('angle').value || 0, auto: $('auto').checked, trim: $('trim').checked, along: $('along').checked, zig: $('zig').checked,
-    gap: Math.max(0, +$('gap').value || 0), travel: 200, accel: 1500, overscan: 2.5 }; // fixed values, only used to compare angles
+    gap: Math.max(0, +$('gap').value || 0), bridge: Math.max(0, +$('bridge').value || 0), travel: 200, accel: 1500, overscan: 2.5 }; // fixed values, only used to compare angles
 }
 $('go').addEventListener('click', () => {
   const p = params();
@@ -707,7 +740,7 @@ $('go').addEventListener('click', () => {
         const angles = p.auto ? [0, 45, 90, 135] : [((p.angle % 180) + 180) % 180];
         let best = null;
         for (const a of angles) {
-          const r = C.hatchLayer(polys, { kerf: p.kerf, angle: a, alongLongAxis: p.along, zigzag: p.zig, splitGap: p.gap, trimEnds: p.trim });
+          const r = C.hatchLayer(polys, { kerf: p.kerf, angle: a, alongLongAxis: p.along, zigzag: p.zig, splitGap: p.gap, bridgeGap: p.bridge, trimEnds: p.trim });
           const st = C.linesStats(r.paths, mp);
           if (!best || st.time < best.st.time) best = { a, r, st };
         }
@@ -904,6 +937,9 @@ $('play').addEventListener('click', () => {
 });
 ['vLines', 'vPath', 'vTravel', 'vScan'].forEach(id => $(id).addEventListener('change', draw));
 $('layers').addEventListener('change', draw);
+function syncBridge() { const k = +$('kerf').value; if (bridgeAuto && k > 0) $('bridge').value = +(k + 0.03).toFixed(4); }
+$('kerf').addEventListener('input', syncBridge);
+$('bridge').addEventListener('input', () => { bridgeAuto = false; });
 function syncAngle() { $('angle').disabled = $('auto').checked; }
 $('auto').addEventListener('change', syncAngle);
 syncAngle();
