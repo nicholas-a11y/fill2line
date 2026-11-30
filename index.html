@@ -115,7 +115,7 @@ canvas.drag{cursor:grabbing}
     <h2>Lines</h2>
     <div class="field"><span>Kerf (mm)<small>Line width. Each strip gets as many lines as fit, centred.</small></span><input type="number" id="kerf" step="0.0001" min="0.01"></div>
     <div class="field"><span>Base angle (°)<small>Direction of lines across wide areas. Untick auto below to use it.</small></span><input type="number" id="angle" step="1" value="0"></div>
-    <label class="check"><input type="checkbox" id="auto" checked><span>Try 0°, 45°, 90° and 135° and keep the fastest<small>Picks the angle with the least stopping and travel.</small></span></label>
+    <label class="check"><input type="checkbox" id="auto"><span>Try 0°, 45°, 90° and 135° and keep the fastest<small>Picks the angle with the least stopping and travel.</small></span></label>
     <label class="check"><input type="checkbox" id="along" checked><span>Run lines along narrow strips<small>A vertical joint gets one vertical line instead of short horizontal ones.</small></span></label>
     <label class="check"><input type="checkbox" id="zig"><span>Join lines in the same area into one zig-zag<small>Fewer stops; the joins burn along the area’s edge.</small></span></label>
     <label class="check sub"><input type="checkbox" id="round" checked><span>Round the turns<small>Swaps each sharp corner of the zig-zag for a small arc (radius half a kerf), so each turn is a smooth U-turn and the head slows less. Arcs cut inside the corners, so they never reach past the line ends.</small></span></label>
