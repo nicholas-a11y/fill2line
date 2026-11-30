@@ -226,6 +226,12 @@ function rectPts(W, H, r) {
   for (const [cx, cy, a0] of cs) for (let i = 0; i <= 8; i++) { const a = (a0 + i * 90 / 8) * Math.PI / 180; pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]); }
   return pts;
 }
+// LightBurn Polygon/Star: corners at 90° - 180°/N + k·360°/N (flat edge on +y); star inner points at Ra × radius between them
+function polyPts(rx, ry, n, ra) {
+  const pts = [], step = ra == null ? 1 : 2, a0 = Math.PI / 2 - Math.PI / n;
+  for (let i = 0; i < n * step; i++) { const a = a0 + 2 * Math.PI * i / (n * step), k = step === 2 && i % 2 ? ra : 1; pts.push([k * rx * Math.cos(a), k * ry * Math.sin(a)]); }
+  return pts;
+}
 function ellipsePts(rx, ry) { const n = 72, pts = []; for (let i = 0; i < n; i++) { const a = 2 * Math.PI * i / n; pts.push([rx * Math.cos(a), ry * Math.sin(a)]); } return pts; }
 
 function parseProject(text, DOMParserImpl) {
@@ -263,6 +269,11 @@ function parseProject(text, DOMParserImpl) {
     let subs = [];
     if (type === 'Rect') subs = [{ pts: rectPts(+el.getAttribute('W'), +el.getAttribute('H'), +el.getAttribute('Cr') || 0), closed: true }];
     else if (type === 'Ellipse') subs = [{ pts: ellipsePts(+el.getAttribute('Rx'), +el.getAttribute('Ry')), closed: true }];
+    else if ((type === 'Star' || type === 'Polygon') && !(+el.getAttribute('Bu')) && +el.getAttribute('N') >= 3) {
+      const rx = +el.getAttribute('Rx'), ry = el.getAttribute('Ry') != null ? +el.getAttribute('Ry') : rx;
+      subs = [{ pts: polyPts(rx, ry, Math.round(+el.getAttribute('N')), type === 'Star' ? +(el.getAttribute('Ra') || 0.5) : null), closed: true }];
+    }
+    else if (type === 'Star' || type === 'Polygon') { warn(type + 's with curved sides (convert to path in LightBurn first)'); return; }
     else if (type === 'Path') {
       const vl = kid(el, 'VertList'), pl = kid(el, 'PrimList');
       const vt = vl ? vl.textContent : vertById[el.getAttribute('VertID')];
