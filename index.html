@@ -55,6 +55,9 @@ input:disabled{opacity:.45; cursor:not-allowed}
 .field:has(input:disabled) span{opacity:.6}
 .check{display:flex; gap:10px; align-items:flex-start; margin:10px 0; cursor:pointer}
 .check input{margin-top:3px; accent-color:var(--accent)}
+.check.sub{margin-left:26px}
+.check:has(input:disabled){cursor:not-allowed}
+.check:has(input:disabled) span{opacity:.6}
 .check small{display:block; color:var(--muted); font-size:.82rem; line-height:1.3}
 button{font:600 .95rem "Barlow",system-ui,sans-serif; border-radius:8px; padding:10px 14px; cursor:pointer; border:1px solid var(--rule); background:var(--field); color:var(--ink)}
 button.primary{background:var(--accent); color:var(--accent-ink); border-color:transparent; width:100%; margin-top:14px}
@@ -115,6 +118,7 @@ canvas.drag{cursor:grabbing}
     <label class="check"><input type="checkbox" id="auto" checked><span>Try 0°, 45°, 90° and 135° and keep the fastest<small>Picks the angle with the least stopping and travel.</small></span></label>
     <label class="check"><input type="checkbox" id="along" checked><span>Run lines along narrow strips<small>A vertical joint gets one vertical line instead of short horizontal ones.</small></span></label>
     <label class="check"><input type="checkbox" id="zig" checked><span>Join lines in the same area into one zig-zag<small>Fewer stops; the joins burn along the area’s edge.</small></span></label>
+    <label class="check sub"><input type="checkbox" id="round"><span>Round the turns<small>Swaps each sharp corner of the zig-zag for a small arc (radius half a kerf), so each turn is a smooth U-turn and the head slows less. Arcs cut inside the corners, so they never reach past the line ends.</small></span></label>
     <label class="check"><input type="checkbox" id="trim" checked><span>Stop lines half a kerf short of outer edges<small>The laser dot is round, so a line that runs to the edge burns half a kerf past it.</small></span></label>
     <div class="field"><span>Join lines in a straight row across gaps up to (mm)<small>Joins lines that a branching joint cuts into pieces, so a thin strip burns as one line. Only joins across filled area; the small square where a joined line crosses the joint is burned twice. Follows kerf + 0.03 until you type a value. 0 leaves them separate.</small></span><input type="number" id="bridge" step="0.01" min="0" value="0"></div>
     <p class="note">Lines that share an X (or Y) are burned as one pass, lowest to highest, with the next pass running back the other way.</p>
@@ -358,7 +362,7 @@ function cellXAt(cell, y) {
 }
 
 // ---------- hatch one layer ----------
-// opts: kerf, angle, snap, stretch (fraction), zigzag (bool), alongLongAxis (bool), bridgeGap (mm)
+// opts: kerf, angle, snap, stretch (fraction), zigzag (bool), roundTurns (bool), alongLongAxis (bool), bridgeGap (mm)
 function hatchLayer(polysWorld, opts) {
   const k = opts.kerf, R = buildRegion(polysWorld, opts.angle || 0, opts.snap == null ? 0.001 : opts.snap);
   const stretch = opts.stretch == null ? 0.1 : opts.stretch;
@@ -389,7 +393,7 @@ function hatchLayer(polysWorld, opts) {
     if (opts.zigzag !== false && lines.length > 1) {
       const path = [];
       lines.forEach((ln, i) => { const seg = i % 2 ? [ln[1], ln[0]] : ln; path.push(seg[0], seg[1]); });
-      runs.push(path);
+      runs.push(opts.roundTurns ? filletPath(path, k / 2) : path);
     } else for (const ln of lines) runs.push(ln);
   }
   // join run ends that touch (corners between cells), connector must be inside the region
@@ -432,6 +436,26 @@ function hatchLayer(polysWorld, opts) {
   const toW = p => [p[0] * ca - p[1] * sa, p[0] * sa + p[1] * ca];
   const groups = groupsR.map(g => g.map(r => r.map(toW)));
   return { paths: [].concat(...groups), groups, cells: R.cells.length };
+}
+// round each interior corner of a polyline with a circular fillet of radius up to rho, kept inside the corner
+// (tangent points no further than half of either neighbouring segment), so the path never reaches further out than before
+function filletPath(path, rho) {
+  if (path.length < 3) return path;
+  const out = [path[0]];
+  for (let i = 1; i + 1 < path.length; i++) {
+    const A = path[i - 1], V = path[i], B = path[i + 1];
+    const l1 = Math.hypot(V[0] - A[0], V[1] - A[1]), l2 = Math.hypot(B[0] - V[0], B[1] - V[1]);
+    if (l1 < 1e-9 || l2 < 1e-9) { out.push(V); continue; }
+    const u1 = [(V[0] - A[0]) / l1, (V[1] - A[1]) / l1], u2 = [(B[0] - V[0]) / l2, (B[1] - V[1]) / l2];
+    const cr = u1[0] * u2[1] - u1[1] * u2[0], phi = Math.atan2(Math.abs(cr), u1[0] * u2[0] + u1[1] * u2[1]); // turn angle
+    if (phi < 1e-3 || phi > Math.PI - 1e-3) { out.push(V); continue; }
+    const tn = Math.tan(phi / 2), T = Math.min(rho * tn, l1 / 2, l2 / 2), r = T / tn, sg = cr > 0 ? 1 : -1;
+    const P1 = [V[0] - u1[0] * T, V[1] - u1[1] * T], Cc = [P1[0] - sg * u1[1] * r, P1[1] + sg * u1[0] * r];
+    const a0 = Math.atan2(P1[1] - Cc[1], P1[0] - Cc[0]), n = Math.max(2, Math.ceil(phi / (Math.PI / 8)));
+    for (let j = 0; j <= n; j++) { const a = a0 + sg * phi * j / n; out.push([Cc[0] + r * Math.cos(a), Cc[1] + r * Math.sin(a)]); }
+  }
+  out.push(path[path.length - 1]);
+  return out;
 }
 // merge single lines that sit on the same row or column across a short gap, if the gap is all inside the region
 // (e.g. a thin strip interrupted wherever a joint branches off it); the gap is then burned twice where the joint's own line crosses it
@@ -756,7 +780,7 @@ function showLayers() {
 
 // ---------- generate ----------
 function params() {
-  return { kerf: +$('kerf').value, angle: +$('angle').value || 0, auto: $('auto').checked, trim: $('trim').checked, along: $('along').checked, zig: $('zig').checked,
+  return { kerf: +$('kerf').value, angle: +$('angle').value || 0, auto: $('auto').checked, trim: $('trim').checked, along: $('along').checked, zig: $('zig').checked, round: $('round').checked,
     gap: Math.max(0, +$('gap').value || 0), bridge: Math.max(0, +$('bridge').value || 0), travel: 200, accel: 1500, overscan: 2.5 }; // fixed values, only used to compare angles
 }
 $('go').addEventListener('click', () => {
@@ -774,7 +798,7 @@ $('go').addEventListener('click', () => {
         const angles = p.auto ? [0, 45, 90, 135] : [((p.angle % 180) + 180) % 180];
         let best = null;
         for (const a of angles) {
-          const r = C.hatchLayer(polys, { kerf: p.kerf, angle: a, alongLongAxis: p.along, zigzag: p.zig, splitGap: p.gap, bridgeGap: p.bridge, trimEnds: p.trim });
+          const r = C.hatchLayer(polys, { kerf: p.kerf, angle: a, alongLongAxis: p.along, zigzag: p.zig, roundTurns: p.round, splitGap: p.gap, bridgeGap: p.bridge, trimEnds: p.trim });
           const st = C.linesStats(r.paths, mp);
           if (!best || st.time < best.st.time) best = { a, r, st };
         }
@@ -977,6 +1001,9 @@ $('bridge').addEventListener('input', () => { bridgeAuto = false; });
 function syncAngle() { $('angle').disabled = $('auto').checked; }
 $('auto').addEventListener('change', syncAngle);
 syncAngle();
+function syncRound() { $('round').disabled = !$('zig').checked; }
+$('zig').addEventListener('change', syncRound);
+syncRound();
 $('fit').addEventListener('click', () => { fitView(); draw(); });
 window.addEventListener('resize', () => { if (project) draw(); });
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
