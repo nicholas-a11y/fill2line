@@ -127,7 +127,7 @@ canvas.drag{cursor:grabbing}
     <label class="check"><input type="checkbox" id="grp" checked><span>Group each pass in LightBurn<small>Every column and row becomes one group, easy to select and check.</small></span></label>
     <label class="check"><input type="checkbox" id="keep" checked><span>Make LightBurn keep this order<small>Turns off Reduce travel moves, Allow reversing and the other reordering options in the project’s optimisation settings.</small></span></label>
     <button class="primary" id="save">Download project</button>
-    <p class="note" id="saveNote">Saved as a .zip holding the new .lbrn2. The fill layers stay in the project with Output switched off; the new line layers copy their speed and power.</p>
+    <p class="note" id="saveNote">Saved as a .zip holding the new .lbrn2. The fill layers stay in the project with Output and Show switched off; each new line layer sits right below its fill layer and copies its speed and power.</p>
   </section>
 </aside>
 
@@ -601,8 +601,11 @@ function writeProject(text, results, opts) {
     let block = m[1];
     const pick = (tag, d) => { const mm = block.match(new RegExp('<' + tag + ' Value="([^"]*)"/>')); return mm ? mm[1] : d; };
     const speed = pick('speed', '100'), maxPower = pick('maxPower', '20'), maxPower2 = pick('maxPower2', maxPower), minPower = pick('minPower', null);
-    if (/<doOutput Value="[^"]*"\/>/.test(block)) block = block.replace(/<doOutput Value="[^"]*"\/>/, '<doOutput Value="0"/>');
-    else block = block.replace(/(<index Value="\d+"\/>)/, '$1' + NL + '        <doOutput Value="0"/>');
+    // switch off Output and Show on the source fill layer
+    for (const [tag, v] of [['doOutput', 0], ['hide', 1]]) {
+      const tre = new RegExp('<' + tag + ' Value="[^"]*"/>');
+      block = tre.test(block) ? block.replace(tre, '<' + tag + ' Value="' + v + '"/>') : block.replace(/\s*$/, NL + '        <' + tag + ' Value="' + v + '"/>' + NL + '    ');
+    }
     const prio = pick('priority', '0');
     out = out.replace(re, block + '$2');
     const nm = 'C' + String(ni).padStart(2, '0');
@@ -625,6 +628,24 @@ function writeProject(text, results, opts) {
   const lastCS = out.lastIndexOf('</CutSetting>');
   const insAt = out.indexOf('\n', lastCS) + 1;
   out = out.slice(0, insAt) + newSettings.join('').replace(/\n/g, NL) + out.slice(insAt);
+  // renumber priorities (the Cuts / Layers order) so each line layer sits immediately below its fill layer
+  const csRe = /<(CutSetting(?:_Img)?) type="[^"]*">[\s\S]*?<\/\1>/g;
+  const idxOf = b => { const m = b.match(/<index Value="(\d+)"\/>/); return m ? +m[1] : -1; };
+  const dstOf = new Map(mapping.map(m => [m.src, m.dst])), isNew = new Set(mapping.map(m => m.dst));
+  const old = [];
+  for (const m of out.matchAll(csRe)) {
+    const i = idxOf(m[0]); if (isNew.has(i)) continue;
+    const p = m[0].match(/<priority Value="(-?\d+)"\/>/);
+    old.push({ i, p: p ? +p[1] : Infinity, pos: old.length });
+  }
+  old.sort((a, b) => a.p - b.p || a.pos - b.pos);
+  const rank = new Map(); let n = 0;
+  for (const o of old) { rank.set(o.i, n++); if (dstOf.has(o.i)) rank.set(dstOf.get(o.i), n++); }
+  out = out.replace(csRe, b => {
+    const i = idxOf(b); if (!rank.has(i)) return b;
+    const tag = '<priority Value="' + rank.get(i) + '"/>';
+    return /<priority Value="[^"]*"\/>/.test(b) ? b.replace(/<priority Value="[^"]*"\/>/, tag) : b.replace(/(<index Value="\d+"\/>)/, '$1' + NL + '        ' + tag);
+  });
   const notes = out.lastIndexOf('<Notes'); const end = out.lastIndexOf('</LightBurnProject>');
   let at = notes >= 0 ? out.lastIndexOf('\n', notes) + 1 : end;
   out = out.slice(0, at) + newShapes.join('').replace(/\n/g, NL) + out.slice(at);
@@ -779,7 +800,7 @@ function showResults() {
 // Hosted anywhere else (GitHub Pages, a local file) it saves the .lbrn2 directly with a normal browser download.
 let downloads = null; const inClaude = !!(window.claude && window.claude.use);
 if (inClaude) window.claude.use('downloads').then(d => { downloads = d; if (!d) $('saveNote').textContent = 'Saving isn’t available in this view. Open the artifact on its own page in a browser to download.'; });
-else $('saveNote').textContent = 'Saves a new .lbrn2. The fill layers stay in the project with Output switched off; the new line layers copy their speed and power.';
+else $('saveNote').textContent = 'Saves a new .lbrn2. The fill layers stay in the project with Output and Show switched off; each new line layer sits right below its fill layer and copies its speed and power.';
 $('save').addEventListener('click', async () => {
   if (!results) return;
   try {
