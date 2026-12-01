@@ -124,6 +124,9 @@ canvas.drag{cursor:grabbing}
     <p class="note">Lines that share an X (or Y) are burned as one pass, lowest to highest, with the next pass running back the other way.</p>
     <div class="field"><span>Split a pass at gaps over (mm)<small>0 keeps every column and row as one pass.</small></span><input type="number" id="gap" step="0.5" min="0" value="0"></div>
 
+    <label class="check"><input type="checkbox" id="over"><span>Overshoot every pass with the laser off<small>After the last burn of a pass the head keeps moving straight on, laser off, and only then turns. Each pass also gets a run-in before its first burn. Turns inside a zig-zag pass are not extended. Written as zero-power lead-in and lead-out layers inside each pass’s group; the whole project’s cut order is set to By Group.</small></span></label>
+    <div class="field"><span>Overshoot distance (mm)<small>How far the head carries on past each end of a pass.</small></span><input type="number" id="overd" step="0.1" min="0.1" value="1" disabled></div>
+
     <button class="primary" id="go">Generate lines</button>
     <div class="status" id="status" role="status"></div>
   </section>
@@ -141,7 +144,7 @@ canvas.drag{cursor:grabbing}
   <div class="bar">
     <label><input type="checkbox" id="vLines" checked> <span class="key" style="background:linear-gradient(var(--burnEdge),var(--burnCore),var(--burnEdge));height:6px"></span> Burn</label>
     <label><input type="checkbox" id="vPath" checked> <span class="key" style="background:var(--path);height:1px"></span> Centre path</label>
-    <label><input type="checkbox" id="vTravel" checked> <span class="key" style="background:var(--travel)"></span> Travel</label>
+    <label><input type="checkbox" id="vTravel" checked> <span class="key" style="background:var(--travel)"></span> Travel / overshoot</label>
     <label><input type="checkbox" id="vScan"> <span class="key" style="background:var(--scan)"></span> Fill, simulated</label>
     <span class="spacer"></span>
     <span class="readout" id="readout"></span>
@@ -549,6 +552,21 @@ function orderRuns(runs, splitGap) {
   return groups;
 }
 
+// ---------- overshoot: laser-off run-in / run-out along the line direction at each end of a pass ----------
+// returns one {pre, post} per group. pre = [outer point, first burn point]; post = [last burn point, outer point]
+function overshootOf(groups, dist) {
+  const dir = (p, q) => { const L = Math.hypot(q[0] - p[0], q[1] - p[1]); return L < 1e-9 ? null : [(q[0] - p[0]) / L, (q[1] - p[1]) / L]; };
+  return groups.map(g => {
+    const a = g[0], b = g[g.length - 1];
+    const s = a[0], e = b[b.length - 1];
+    const u = a.length > 1 ? dir(a[1], a[0]) : null, w = b.length > 1 ? dir(b[b.length - 2], b[b.length - 1]) : null;
+    return {
+      pre: u ? [[s[0] + u[0] * dist, s[1] + u[1] * dist], s] : null,
+      post: w ? [e, [e[0] + w[0] * dist, e[1] + w[1] * dist]] : null
+    };
+  });
+}
+
 // ---------- fill scanline simulation (for comparison preview / time) ----------
 function fillScanlines(polysWorld, interval, angleDeg) {
   const R = buildRegion(polysWorld, angleDeg || 0, 0);
@@ -617,7 +635,7 @@ function fillStats(scan, p) { // bidirectional scan with overscan
 
 // ---------- writing ----------
 function writeProject(text, results, opts) {
-  // results: [{srcIndex, paths}] ; opts.keepOrder (bool)
+  // results: [{srcIndex, paths, groups, over}] ; opts.keepOrder (bool), opts.group (bool), opts.overshoot (bool)
   let out = text;
   const NL = /\r\n/.test(text) ? '\r\n' : '\n';
   const used = new Set();
@@ -628,10 +646,11 @@ function writeProject(text, results, opts) {
   (text.match(/PrimID="(\d+)"/g) || []).forEach(s => maxP = Math.max(maxP, +s.match(/\d+/)[0]));
   let vid = maxV + 1, pid = maxP + 1;
   const newSettings = [], newShapes = [], mapping = [];
+  const alloc = () => { let ni = 0; while (used.has(ni) && ni < 30) ni++; if (ni >= 30) throw new Error('No free layer left (LightBurn has 30).'); used.add(ni); return ni; };
   for (const r of results) {
-    let ni = 0; while (used.has(ni) && ni < 30) ni++;
-    if (ni >= 30) throw new Error('No free layer left (LightBurn has 30).');
-    used.add(ni);
+    const useOver = !!(opts && opts.overshoot && r.over);
+    const ni = alloc();
+    const pi = useOver ? alloc() : -1, qi = useOver ? alloc() : -1; // lead-in and lead-out layers
     // disable output on source fill layer
     const re = new RegExp('(<CutSetting type="[^"]*">(?:(?!</CutSetting>)[\\s\\S])*?<index Value="' + r.srcIndex + '"/>(?:(?!</CutSetting>)[\\s\\S])*?)(</CutSetting>)');
     const m = out.match(re); if (!m) throw new Error('Layer ' + r.srcIndex + ' settings not found.');
@@ -649,17 +668,28 @@ function writeProject(text, results, opts) {
     newSettings.push('    <CutSetting type="Cut">\n        <index Value="' + ni + '"/>\n        <name Value="' + nm + '"/>\n' +
       (minPower != null ? '        <minPower Value="' + minPower + '"/>\n' : '') +
       '        <maxPower Value="' + maxPower + '"/>\n        <maxPower2 Value="' + maxPower2 + '"/>\n        <speed Value="' + speed + '"/>\n        <priority Value="' + prio + '"/>\n    </CutSetting>\n');
-    const pathXml = (p, ind) => {
+    if (useOver) {
+      for (const [ix, label] of [[pi, ' lead-in'], [qi, ' lead-out']]) {
+        newSettings.push('    <CutSetting type="Cut">\n        <index Value="' + ix + '"/>\n        <name Value="' + nm + label + '"/>\n' +
+          '        <minPower Value="0"/>\n        <maxPower Value="0"/>\n        <maxPower2 Value="0"/>\n        <speed Value="' + speed + '"/>\n        <priority Value="' + prio + '"/>\n    </CutSetting>\n');
+      }
+    }
+    const pathXml = (p, ind, li) => {
       let vl = '', pl = '';
       p.forEach((pt, i) => { vl += 'V' + fmt(pt[0]) + ' ' + fmt(pt[1]) + 'c0x1c1x1'; if (i) pl += 'L' + (i - 1) + ' ' + i; });
-      return ind + '<Shape Type="Path" CutIndex="' + ni + '" VertID="' + (vid++) + '" PrimID="' + (pid++) + '">\n' + ind + '    <XForm>1 0 0 1 0 0</XForm>\n' + ind + '    <VertList>' + vl + '</VertList>\n' + ind + '    <PrimList>' + pl + '</PrimList>\n' + ind + '</Shape>\n';
+      return ind + '<Shape Type="Path" CutIndex="' + (li == null ? ni : li) + '" VertID="' + (vid++) + '" PrimID="' + (pid++) + '">\n' + ind + '    <XForm>1 0 0 1 0 0</XForm>\n' + ind + '    <VertList>' + vl + '</VertList>\n' + ind + '    <PrimList>' + pl + '</PrimList>\n' + ind + '</Shape>\n';
     };
-    const groups = (opts && opts.group && r.groups) ? r.groups : r.paths.map(p => [p]);
-    for (const g of groups) {
-      if (g.length === 1) { newShapes.push(pathXml(g[0], '    ')); continue; }
-      newShapes.push('    <Shape Type="Group">\n        <XForm>1 0 0 1 0 0</XForm>\n        <Children>\n' + g.map(p => pathXml(p, '            ')).join('') + '        </Children>\n    </Shape>\n');
-    }
-    mapping.push({ src: r.srcIndex, dst: ni, name: nm });
+    const groups = (useOver || (opts && opts.group && r.groups)) ? r.groups : r.paths.map(p => [p]);
+    groups.forEach((g, gi) => {
+      const ov = useOver ? r.over[gi] : null;
+      if (!ov && g.length === 1) { newShapes.push(pathXml(g[0], '    ')); return; }
+      newShapes.push('    <Shape Type="Group">\n        <XForm>1 0 0 1 0 0</XForm>\n        <Children>\n' +
+        (ov && ov.pre ? pathXml(ov.pre, '            ', pi) : '') +
+        g.map(p => pathXml(p, '            ')).join('') +
+        (ov && ov.post ? pathXml(ov.post, '            ', qi) : '') +
+        '        </Children>\n    </Shape>\n');
+    });
+    mapping.push({ src: r.srcIndex, dst: ni, all: useOver ? [pi, ni, qi] : [ni], name: nm + (useOver ? ' (+ lead-in C' + String(pi).padStart(2, '0') + ', lead-out C' + String(qi).padStart(2, '0') + ')' : '') });
   }
   // insert settings after last CutSetting
   const lastCS = out.lastIndexOf('</CutSetting>');
@@ -668,7 +698,7 @@ function writeProject(text, results, opts) {
   // renumber priorities (the Cuts / Layers order) so each line layer sits immediately below its fill layer
   const csRe = /<(CutSetting(?:_Img)?) type="[^"]*">[\s\S]*?<\/\1>/g;
   const idxOf = b => { const m = b.match(/<index Value="(\d+)"\/>/); return m ? +m[1] : -1; };
-  const dstOf = new Map(mapping.map(m => [m.src, m.dst])), isNew = new Set(mapping.map(m => m.dst));
+  const dstOf = new Map(mapping.map(m => [m.src, m.all])), isNew = new Set(mapping.flatMap(m => m.all));
   const old = [];
   for (const m of out.matchAll(csRe)) {
     const i = idxOf(m[0]); if (isNew.has(i)) continue;
@@ -677,7 +707,7 @@ function writeProject(text, results, opts) {
   }
   old.sort((a, b) => a.p - b.p || a.pos - b.pos);
   const rank = new Map(); let n = 0;
-  for (const o of old) { rank.set(o.i, n++); if (dstOf.has(o.i)) rank.set(dstOf.get(o.i), n++); }
+  for (const o of old) { rank.set(o.i, n++); if (dstOf.has(o.i)) for (const d of dstOf.get(o.i)) rank.set(d, n++); }
   out = out.replace(csRe, b => {
     const i = idxOf(b); if (!rank.has(i)) return b;
     const tag = '<priority Value="' + rank.get(i) + '"/>';
@@ -686,11 +716,15 @@ function writeProject(text, results, opts) {
   const notes = out.lastIndexOf('<Notes'); const end = out.lastIndexOf('</LightBurnProject>');
   let at = notes >= 0 ? out.lastIndexOf('\n', notes) + 1 : end;
   out = out.slice(0, at) + newShapes.join('').replace(/\n/g, NL) + out.slice(at);
-  if (opts && opts.keepOrder) {
-    const set = (tag, v) => { out = out.replace(new RegExp('<' + tag + ' Value="[^"]*"/>'), '<' + tag + ' Value="' + v + '"/>'); };
+  const set = (tag, v) => { const tre = new RegExp('<' + tag + ' Value="[^"]*"/>'); if (!tre.test(out)) return false; out = out.replace(tre, '<' + tag + ' Value="' + v + '"/>'); return true; };
+  if (opts && (opts.keepOrder || opts.overshoot)) { // overshoot needs the order inside each group left alone
     set('Optimize_ReduceTravel', 0); set('Optimize_AllowReverse', 0); set('Optimize_ReduceDirChanges', 0); set('Optimize_ChooseCorners', 0); set('Optimize_OptimalEntryPoint', 0); set('Optimize_InnerToOuter', 0);
   }
-  return { text: out, mapping };
+  let byGroup = null;
+  if (opts && opts.overshoot) { // each pass (lead-in, burn, lead-out) must run together, so order by group instead of by layer
+    byGroup = set('Optimize_ByGroup', 1); set('Optimize_ByLayer', 0); set('Optimize_ByPriority', 0);
+  }
+  return { text: out, mapping, byGroup };
 }
 
 // ---------- tiny zip (store) ----------
@@ -716,7 +750,7 @@ function zipStore(files) { // [{name, data:Uint8Array}]
   return new Blob([...parts, ...central, new Uint8Array(e.buffer)], { type: 'application/zip' });
 }
 
-const api = { parseProject, hatchLayer, fillScanlines, linesStats, fillStats, writeProject, zipStore, buildRegion };
+const api = { parseProject, hatchLayer, overshootOf, fillScanlines, linesStats, fillStats, writeProject, zipStore, buildRegion };
 if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.FillToLines = api;
 })(typeof self !== 'undefined' ? self : this);
 
@@ -781,11 +815,13 @@ function showLayers() {
 // ---------- generate ----------
 function params() {
   return { kerf: +$('kerf').value, angle: +$('angle').value || 0, auto: $('auto').checked, trim: $('trim').checked, along: $('along').checked, zig: $('zig').checked, round: $('round').checked,
-    gap: Math.max(0, +$('gap').value || 0), bridge: Math.max(0, +$('bridge').value || 0), travel: 200, accel: 1500, overscan: 2.5 }; // fixed values, only used to compare angles
+    gap: Math.max(0, +$('gap').value || 0), bridge: Math.max(0, +$('bridge').value || 0), over: $('over').checked, overd: +$('overd').value || 0,
+    travel: 200, accel: 1500, overscan: 2.5 }; // fixed values, only used to compare angles
 }
 $('go').addEventListener('click', () => {
   const p = params();
   if (!(p.kerf > 0.005)) { $('status').textContent = 'Enter a kerf larger than 0.005 mm.'; return; }
+  if (p.over && !(p.overd > 0)) { $('status').textContent = 'Enter an overshoot distance larger than 0 mm.'; return; }
   const sel = [...document.querySelectorAll('.lcb')].filter(c => c.checked).map(c => +c.dataset.index);
   if (!sel.length) { $('status').textContent = 'Tick at least one fill layer.'; return; }
   $('go').disabled = true; $('status').textContent = 'Working…';
@@ -803,10 +839,10 @@ $('go').addEventListener('click', () => {
           if (!best || st.time < best.st.time) best = { a, r, st };
         }
         const scan = C.fillScanlines(polys, L.interval, L.angle || 0);
-        out.push({ L, angle: best.a, paths: best.r.paths, groups: best.r.groups, st: best.st, scan, fst: C.fillStats(scan, mp) });
+        out.push({ L, angle: best.a, paths: best.r.paths, groups: best.r.groups, over: p.over ? C.overshootOf(best.r.groups, p.overd) : null, st: best.st, scan, fst: C.fillStats(scan, mp) });
       }
       results = out;
-      $('status').textContent = 'Done in ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s' + (p.auto ? ', using ' + out.map(o => o.angle + '°').join(', ') : '') + '.';
+      $('status').textContent = 'Done in ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s' + (p.auto ? ', using ' + out.map(o => o.angle + '°').join(', ') : '') + (p.over ? ', overshoot ' + p.overd + ' mm' : '') + '.';
       $('resultsSec').hidden = false; setupPlay(); draw();
     } catch (e) { $('status').textContent = 'Could not generate lines: ' + e.message; }
     $('go').disabled = false;
@@ -841,9 +877,11 @@ else $('saveNote').textContent = 'Saves a new .lbrn2. The fill layers stay in th
 $('save').addEventListener('click', async () => {
   if (!results) return;
   try {
-    const w = C.writeProject(project.text, results.map(r => ({ srcIndex: r.L.index, paths: r.paths, groups: r.groups })), { keepOrder: $('keep').checked, group: $('grp').checked });
+    const anyOver = results.some(r => r.over);
+    const w = C.writeProject(project.text, results.map(r => ({ srcIndex: r.L.index, paths: r.paths, groups: r.groups, over: r.over })), { keepOrder: $('keep').checked, group: $('grp').checked, overshoot: anyOver });
     const name = fileName + '_lines';
-    const layersMsg = ' New layers: ' + w.mapping.map(m => 'C' + String(m.src).padStart(2, '0') + ' → ' + m.name).join(', ') + '.';
+    const layersMsg = ' New layers: ' + w.mapping.map(m => 'C' + String(m.src).padStart(2, '0') + ' → ' + m.name).join(', ') + '.' +
+      (anyOver ? (w.byGroup === false ? ' This project has no cut-order setting I could change: in LightBurn open Optimization Settings and set the order to By Group, or the overshoot moves will run out of sequence.' : ' Cut order set to By Group.') : '');
     if (!inClaude) {
       const url = URL.createObjectURL(new Blob([w.text], { type: 'application/xml' }));
       const a = document.createElement('a'); a.href = url; a.download = name + '.lbrn2'; document.body.appendChild(a); a.click(); a.remove();
@@ -853,7 +891,7 @@ $('save').addEventListener('click', async () => {
     const blob = C.zipStore([{ name: name + '.lbrn2', data: new TextEncoder().encode(w.text) }]);
     if (!downloads) { $('saveNote').textContent = 'Saving isn’t available in this view.'; return; }
     await downloads.save({ filename: name + '.zip', data: blob });
-    $('saveNote').textContent = 'Saved ' + name + '.zip. New layers: ' + w.mapping.map(m => 'C' + String(m.src).padStart(2, '0') + ' → ' + m.name).join(', ') + '.';
+    $('saveNote').textContent = 'Saved ' + name + '.zip.' + layersMsg;
   } catch (e) {
     const code = e && e.code;
     $('saveNote').textContent = code === 'declined' ? 'Download cancelled.' : code === 'rate_limited' ? 'A save prompt is already open. Try again in a moment.' : 'Could not save: ' + (e && e.message || code || 'unknown error');
@@ -919,8 +957,15 @@ function draw() {
   const kerf = +$('kerf').value || 0.1, kerfPx = kerf * view.sc;
   const total = results.reduce((n, r) => n + r.paths.length, 0);
   const upto = Math.round(total * (+$('prog').value) / 1000);
-  const shown = []; let n = 0;
-  outer: for (const r of results) for (const p of r.paths) { if (n++ >= upto) break outer; shown.push(p); }
+  const shown = [], meta = []; let n = 0;
+  outer: for (const r of results) for (let gi = 0; gi < r.groups.length; gi++) {
+    const g = r.groups[gi];
+    for (let i = 0; i < g.length; i++) {
+      if (n++ >= upto) break outer;
+      shown.push(g[i]);
+      meta.push({ pre: i === 0 && r.over ? r.over[gi].pre : null, post: i === g.length - 1 && r.over ? r.over[gi].post : null });
+    }
+  }
   const tracePaths = () => { ctx.beginPath(); for (const p of shown) p.forEach(([x, y], i) => { const [u, v] = T(x, y); i ? ctx.lineTo(u, v) : ctx.moveTo(u, v); }); };
   if ($('vScan').checked) {
     ctx.strokeStyle = css('--scan'); ctx.globalAlpha = kerfPx > 2 ? 0.3 : 0.8; ctx.lineWidth = Math.max(hair, kerfPx); ctx.lineCap = 'round';
@@ -935,7 +980,6 @@ function draw() {
     if (kerfPx < 2) { ctx.strokeStyle = '#4A2E18'; ctx.lineWidth = Math.max(hair, kerfPx); ctx.stroke(); }
     else {
       // smooth radial profile: many thin layers blending edge → mid → core colour
-      const hex = h => { h = h.replace('#', ''); return [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16)); };
       const E = [222, 196, 165], M = [128, 84, 50], K = [30, 18, 10]; // scorch at the edge, browning, char at the centre
       const N = kerfPx > 40 ? 16 : kerfPx > 12 ? 10 : 6;
       for (let i = 0; i < N; i++) {
@@ -949,7 +993,15 @@ function draw() {
   }
   if ($('vTravel').checked) {
     ctx.strokeStyle = 'rgba(40,24,10,.55)'; ctx.lineWidth = Math.max(hair, 0.7); ctx.setLineDash([4, 3]); ctx.lineCap = 'butt'; ctx.beginPath();
-    let prev = null; for (const p of shown) { if (prev) { const [u, v] = T(prev[0], prev[1]), [a, b] = T(p[0][0], p[0][1]); if (Math.hypot(a - u, b - v) > 0.5) { ctx.moveTo(u, v); ctx.lineTo(a, b); } } prev = p[p.length - 1]; }
+    const seg = (a, b) => { const [u, v] = T(a[0], a[1]), [x, y] = T(b[0], b[1]); if (Math.hypot(x - u, y - v) > 0.5) { ctx.moveTo(u, v); ctx.lineTo(x, y); } };
+    let prevEnd = null;
+    shown.forEach((p, i) => {
+      const m = meta[i], st = m.pre ? m.pre[0] : p[0];
+      if (prevEnd) seg(prevEnd, st);          // travel to the start (or the run-in point)
+      if (m.pre) seg(st, p[0]);               // run-in, laser off
+      const e = p[p.length - 1];
+      if (m.post) { seg(e, m.post[1]); prevEnd = m.post[1]; } else prevEnd = e; // run-out, laser off
+    });
     ctx.stroke(); ctx.setLineDash([]);
   }
   if ($('vPath').checked) {
@@ -1004,6 +1056,9 @@ syncAngle();
 function syncRound() { $('round').disabled = !$('zig').checked; }
 $('zig').addEventListener('change', syncRound);
 syncRound();
+function syncOver() { $('overd').disabled = !$('over').checked; }
+$('over').addEventListener('change', syncOver);
+syncOver();
 $('fit').addEventListener('click', () => { fitView(); draw(); });
 window.addEventListener('resize', () => { if (project) draw(); });
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
