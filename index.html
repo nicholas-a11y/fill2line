@@ -124,7 +124,7 @@ canvas.drag{cursor:grabbing}
     <p class="note">Lines that share an X (or Y) are burned as one pass, lowest to highest, with the next pass running back the other way.</p>
     <div class="field"><span>Split a pass at gaps over (mm)<small>0 keeps every column and row as one pass.</small></span><input type="number" id="gap" step="0.5" min="0" value="0"></div>
 
-    <label class="check"><input type="checkbox" id="over"><span>Overshoot every pass with the laser off<small>After the last burn of a pass the head keeps moving straight on, laser off, and only then turns. Each pass also gets a run-in before its first burn. Turns inside a zig-zag pass are not extended. Written as zero-power lead-in and lead-out layers, saved ungrouped in burn order (lead-in, burns, lead-out for each pass). Untick Optimize Cut Path in LightBurn so it burns in the saved order.</small></span></label>
+    <label class="check"><input type="checkbox" id="over"><span>Overshoot every pass with the laser off<small>After the last burn of a pass the head keeps moving straight on, laser off, and only then turns. Each pass also gets a run-in before its first burn. Turns inside a zig-zag pass are not extended. Written as zero-power lead-in and lead-out layers inside each pass’s group; the whole project’s cut order is set to By Group.</small></span></label>
     <div class="field"><span>Overshoot distance (mm)<small>How far the head carries on past each end of a pass.</small></span><input type="number" id="overd" step="0.1" min="0.1" value="1" disabled></div>
 
     <button class="primary" id="go">Generate lines</button>
@@ -133,7 +133,7 @@ canvas.drag{cursor:grabbing}
 
   <section id="resultsSec" hidden>
     <h2>Save</h2>
-    <label class="check"><input type="checkbox" id="grp" checked><span>Group each pass in LightBurn<small>Every column and row becomes one group, easy to select and check. Overshoot passes are never grouped, so their lead-in and lead-out keep their place in the burn order.</small></span></label>
+    <label class="check"><input type="checkbox" id="grp" checked><span>Group each pass in LightBurn<small>Every column and row becomes one group, easy to select and check.</small></span></label>
     <label class="check"><input type="checkbox" id="keep" checked><span>Make LightBurn keep this order<small>Turns off Reduce travel moves, Allow reversing and the other reordering options in the project’s optimisation settings.</small></span></label>
     <button class="primary" id="save">Download project</button>
     <p class="note" id="saveNote">Saved as a .zip holding the new .lbrn2. The fill layers stay in the project with Output and Show switched off; each new line layer sits right below its fill layer and copies its speed and power.</p>
@@ -682,15 +682,11 @@ function writeProject(text, results, opts) {
     const groups = (useOver || (opts && opts.group && r.groups)) ? r.groups : r.paths.map(p => [p]);
     groups.forEach((g, gi) => {
       const ov = useOver ? r.over[gi] : null;
-      if (ov) { // ungrouped, in burn order, so LightBurn's creation order alone keeps each lead-in/lead-out bookending its pass
-        if (ov.pre) newShapes.push(pathXml(ov.pre, '    ', pi));
-        g.forEach(p => newShapes.push(pathXml(p, '    ')));
-        if (ov.post) newShapes.push(pathXml(ov.post, '    ', qi));
-        return;
-      }
-      if (g.length === 1) { newShapes.push(pathXml(g[0], '    ')); return; }
+      if (!ov && g.length === 1) { newShapes.push(pathXml(g[0], '    ')); return; }
       newShapes.push('    <Shape Type="Group">\n        <XForm>1 0 0 1 0 0</XForm>\n        <Children>\n' +
+        (ov && ov.pre ? pathXml(ov.pre, '            ', pi) : '') +
         g.map(p => pathXml(p, '            ')).join('') +
+        (ov && ov.post ? pathXml(ov.post, '            ', qi) : '') +
         '        </Children>\n    </Shape>\n');
     });
     mapping.push({ src: r.srcIndex, dst: ni, all: useOver ? [pi, ni, qi] : [ni], name: nm + (useOver ? ' (+ lead-in C' + String(pi).padStart(2, '0') + ', lead-out C' + String(qi).padStart(2, '0') + ')' : '') });
@@ -721,10 +717,14 @@ function writeProject(text, results, opts) {
   let at = notes >= 0 ? out.lastIndexOf('\n', notes) + 1 : end;
   out = out.slice(0, at) + newShapes.join('').replace(/\n/g, NL) + out.slice(at);
   const set = (tag, v) => { const tre = new RegExp('<' + tag + ' Value="[^"]*"/>'); if (!tre.test(out)) return false; out = out.replace(tre, '<' + tag + ' Value="' + v + '"/>'); return true; };
-  if (opts && opts.keepOrder) {
+  if (opts && (opts.keepOrder || opts.overshoot)) { // overshoot needs the order inside each group left alone
     set('Optimize_ReduceTravel', 0); set('Optimize_AllowReverse', 0); set('Optimize_ReduceDirChanges', 0); set('Optimize_ChooseCorners', 0); set('Optimize_OptimalEntryPoint', 0); set('Optimize_InnerToOuter', 0);
   }
-  return { text: out, mapping };
+  let byGroup = null;
+  if (opts && opts.overshoot) { // each pass (lead-in, burn, lead-out) must run together, so order by group instead of by layer
+    byGroup = set('Optimize_ByGroup', 1); set('Optimize_ByLayer', 0); set('Optimize_ByPriority', 0);
+  }
+  return { text: out, mapping, byGroup };
 }
 
 // ---------- tiny zip (store) ----------
@@ -881,7 +881,7 @@ $('save').addEventListener('click', async () => {
     const w = C.writeProject(project.text, results.map(r => ({ srcIndex: r.L.index, paths: r.paths, groups: r.groups, over: r.over })), { keepOrder: $('keep').checked, group: $('grp').checked, overshoot: anyOver });
     const name = fileName + '_lines';
     const layersMsg = ' New layers: ' + w.mapping.map(m => 'C' + String(m.src).padStart(2, '0') + ' → ' + m.name).join(', ') + '.' +
-      (anyOver ? ' Overshoot passes are saved in burn order (lead-in, burns, lead-out). In LightBurn, untick Optimize Cut Path so it burns in that order; with it on, ordering by layer runs all the lead-ins first.' : '');
+      (anyOver ? (w.byGroup === false ? ' This project has no cut-order setting I could change: in LightBurn open Optimization Settings and set the order to By Group, or the overshoot moves will run out of sequence.' : ' Cut order set to By Group.') : '');
     if (!inClaude) {
       const url = URL.createObjectURL(new Blob([w.text], { type: 'application/xml' }));
       const a = document.createElement('a'); a.href = url; a.download = name + '.lbrn2'; document.body.appendChild(a); a.click(); a.remove();
